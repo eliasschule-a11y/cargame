@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>2D Auto — Vor der Polizei weglaufen</title>
+<style>
+  html,body { height:100%; margin:0; background:#111; color:#eee; font-family:system-ui,Segoe UI,Roboto,Arial; }
+  #game { display:block; margin:10px auto; background:#0b2a1a; box-shadow:0 6px 20px rgba(0,0,0,0.6); }
+  #hud { width:900px; margin:0 auto; display:flex; justify-content:space-between; align-items:center; gap:10px; }
+  #hud button { padding:6px 12px; border-radius:6px; border:none; background:#2b9; color:#022; font-weight:700; cursor:pointer;}
+  #overlay { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); color:#fff; text-align:center;
+             background:rgba(0,0,0,0.7); padding:20px 28px; border-radius:10px; display:none; }
+  small { color:#9cc; display:block; margin-top:6px; }
+  #container { position:relative; width:900px; margin:10px auto 40px; }
+</style>
+</head>
+<body>
+  <div id="hud">
+    <div>Zeit: <span id="time">0.0</span>s — Distanz: <span id="distance">0</span>m</div>
+    <div>
+      Steuerung: <strong>W / ↑</strong> Gas, <strong>S / ↓</strong> Bremse, <strong>A / ←</strong> links, <strong>D / →</strong> rechts
+    </div>
+    <div>
+      <button id="restartBtn">Neustart</button>
+      <button id="toggleDebug">Debug</button>
+    </div>
+  </div>
+
+  <div id="container">
+    <canvas id="game" width="900" height="600"></canvas>
+    <div id="overlay"></div>
+  </div>
+
+<script>
+/*
+  Einfaches 2D-Autospiel:
+  - Top-down view
+  - Spielerauto mit Beschleunigung, Drehung und Reibung
+  - Polizeiauto verfolgt den Spieler mit einfacher KI
+  - Hindernisse (Rechtecke)
+  - Anzeige Zeit & Distanz
+  - Game over, Neustart
+*/
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const overlay = document.getElementById('overlay');
+const timeEl = document.getElementById('time');
+const distEl = document.getElementById('distance');
+const restartBtn = document.getElementById('restartBtn');
+const toggleDebug = document.getElementById('toggleDebug');
+
+let debug = false;
+toggleDebug.onclick = () => { debug = !debug; };
+
+const W = canvas.width, H = canvas.height;
+
+// Spielzustand
+let state = {
+  running: true,
+  time: 0,
+  distance: 0, // meter (abstrakt)
+};
+
+// Steuerung
+const keys = {};
+
+// Entities
+class Car {
+  constructor(x,y,color){
+    this.x = x; this.y = y;
+    this.vx = 0; this.vy = 0;
+    this.angle = 0; // rad
+    this.speed = 0;
+    this.width = 32; this.height = 48;
+    this.color = color || 'white';
+    this.maxSpeed = 5;
+    this.acc = 0.18;
+    this.friction = 0.04;
+    this.turnSpeed = 0.04;
+  }
+  updateControls(inputForward, inputBackward, steerLeft, steerRight){
+    // Speed change
+    if(inputForward) this.speed += this.acc;
+    if(inputBackward) this.speed -= this.acc*0.8;
+    // clamp speed
+    if(this.speed > this.maxSpeed) this.speed = this.maxSpeed;
+    if(this.speed < -this.maxSpeed*0.6) this.speed = -this.maxSpeed*0.6;
+    // friction
+    if(!inputForward && !inputBackward){
+      if(this.speed > 0) this.speed -= this.friction;
+      if(this.speed < 0) this.speed += this.friction;
+      if(Math.abs(this.speed) < 0.02) this.speed = 0;
+    }
+    // turning (abhängig von speed)
+    const turnFactor = Math.min(1, Math.abs(this.speed)/this.maxSpeed);
+    if(steerLeft) this.angle -= this.turnSpeed * (this.speed===0?0.4:turnFactor);
+    if(steerRight) this.angle += this.turnSpeed * (this.speed===0?0.4:turnFactor);
+    // update velocity
+    this.vx = Math.sin(this.angle) * this.speed;
+    this.vy = -Math.cos(this.angle) * this.speed;
+    this.x += this.vx;
+    this.y += this.vy;
+    // keep inside world (wrap)
+    if(this.x < -50) this.x = W+50;
+    if(this.x > W+50) this.x = -50;
+    if(this.y < -50) this.y = H+50;
+    if(this.y > H+50) this.y = -50;
+  }
+  draw(ctx){
+    ctx.save();
+    ctx.translate(this.x,this.y);
+    ctx.rotate(this.angle);
+    // car body
+    ctx.fillStyle = this.color;
+    roundRect(ctx, -this.width/2, -this.height/2, this.width, this.height, 5, true, false);
+    // windows / details
+    ctx.fillStyle = 'rgba(255,255,255,0.15)';
+    ctx.fillRect(-10,-14,20,10);
+    // wheels (simple)
+    ctx.fillStyle = '#222';
+    ctx.fillRect(-this.width/2-1, -this.height/2+4, 4, 10);
+    ctx.fillRect(this.width/2-3, -this.height/2+4, 4, 10);
+    ctx.fillRect(-this.width/2-1, this.height/2-14, 4, 10);
+    ctx.fillRect(this.width/2-3, this.height/2-14, 4, 10);
+    ctx.restore();
+  }
+}
+
+// helper to draw rounded rect
+function roundRect(ctx,x,y,w,h,r,fill,stroke){
+  if (typeof r === 'undefined') r = 5;
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);
+  ctx.arcTo(x,y,x+w,y,r);
+  ctx.closePath();
+  if(fill) ctx.fill();
+  if(stroke) ctx.stroke();
+}
+
+// Spielobjekte init
+let player = null;
+let police = null;
+let obstacles = [];
+
+function newGame(){
+  player = new Car(W/2, H*0.7, '#3ad');
+  player.angle = 0;
+  player.maxSpeed = 6;
+  police = new Car(W/2 + 0, H*0.2, '#d33');
+  police.maxSpeed = 4.2;
+  police.speed = 0;
+  police.friction = 0.02;
+  // generate obstacles
+  obstacles = [];
+  const obsCount = 10;
+  for(let i=0;i<obsCount;i++){
+    const ow = rand(40,120), oh = rand(20,100);
+    const ox = rand(50,W-50), oy = rand(50,H-50);
+    obstacles.push({x:ox,y:oy,w:ow,h:oh});
+  }
+  state.running = true;
+  state.time = 0;
+  state.distance = 0;
+  overlay.style.display = 'none';
+}
+
+restartBtn.onclick = () => { newGame(); };
+
+// keyboard events
+window.addEventListener('keydown', (e) => {
+  keys[e.key.toLowerCase()] = true;
+  // prevent scroll on arrows / space
+  if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(e.key.toLowerCase())) e.preventDefault();
+});
+window.addEventListener('keyup', (e) => {
+  keys[e.key.toLowerCase()] = false;
+});
+
+// simple random helper
+function rand(a,b){ return Math.floor(Math.random()*(b-a+1))+a; }
+
+// collision between rotated rect (car) approximated as circle for simplicity
+function circleRectCollision(cx,cy,r, rx,ry,rw,rh){
+  const closestX = clamp(cx, rx, rx+rw);
+  const closestY = clamp(cy, ry, ry+rh);
+  const dx = cx - closestX;
+  const dy = cy - closestY;
+  return (dx*dx + dy*dy) < (r*r);
+}
+
+function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+
+// Police AI: chase player's position with steering towards player, avoid obstacles a bit
+function updatePolice(dt){
+  // vector to player
+  const dx = player.x - police.x;
+  const dy = player.y - police.y;
+  const desired = Math.atan2(dx, -dy); // angle to player in same coordinate system as car.angle
+  // angle difference normalization
+  let angDiff = desired - police.angle;
+  angDiff = ((angDiff + Math.PI) % (2*Math.PI)) - Math.PI;
+  // rotate towards player
+  const steer = Math.sign(angDiff) * Math.min(0.06, Math.abs(angDiff));
+  police.angle += steer;
+  // accelerate if far, decelerate if close
+  const dist = Math.hypot(dx,dy);
+  if(dist > 150) police.speed += 0.06;
+  else if(dist > 80) police.speed += 0.03;
+  else police.speed -= 0.08;
+  // clamp speed and update position
+  police.speed = clamp(police.speed, -1, police.maxSpeed);
+  police.vx = Math.sin(police.angle) * police.speed;
+  police.vy = -Math.cos(police.angle) * police.speed;
+  // simple obstacle avoidance: if about to hit, steer away
+  for(const ob of obstacles){
+    if(circleRectCollision(police.x + police.vx*10, police.y + police.vy*10, 16, ob.x, ob.y, ob.w, ob.h)){
+      police.angle += 0.2 * (Math.random()>0.5?1:-1);
+      police.speed *= 0.8;
+    }
+  }
+  police.x += police.vx;
+  police.y += police.vy;
+  // wrap edges
+  if(police.x < -50) police.x = W+50;
+  if(police.x > W+50) police.x = -50;
+  if(police.y < -50) police.y = H+50;
+  if(police.y > H+50) police.y = -50;
+}
+
+// game loop
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if(state.running) {
+    state.time += dt;
+    // controls mapping
+    const forward = keys['w'] || keys['arrowup'];
+    const backward = keys['s'] || keys['arrowdown'];
+    const left = keys['a'] || keys['arrowleft'];
+    const right = keys['d'] || keys['arrowright'];
+    player.updateControls(forward, backward, left, right);
+    updatePolice(dt);
+
+    // check collisions player <-> obstacles
+    const playerRadius = 18;
+    for(const ob of obstacles){
+      if(circleRectCollision(player.x, player.y, playerRadius, ob.x, ob.y, ob.w, ob.h)){
+        // simple collision response: bounce back and slow down
+        player.x -= player.vx * 4;
+        player.y -= player.vy * 4;
+        player.speed *= -0.3;
+      }
+    }
+
+    // check police catches player
+    const dx = player.x - police.x, dy = player.y - police.y;
+    const d = Math.hypot(dx,dy);
+    if(d < 28){
+      // caught
+      state.running = false;
+      showOverlay(`GAME OVER — Du wurdest erwischt!<small>Überlebt: ${state.time.toFixed(1)} s — Distanz: ${Math.floor(state.distance)} m</small>`);
+    }
+
+    // update distance (abstrahiert aus player speed)
+    state.distance += Math.abs(player.speed) * 0.6;
+
+    // optionally, police speed increase over time to make harder
+    police.maxSpeed = 4.2 + Math.min(2.0, state.time*0.03);
+  }
+
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+function draw(){
+  // clear
+  ctx.clearRect(0,0,W,H);
+
+  // background grid (road-like)
+  ctx.fillStyle = '#0b2a1a';
+  ctx.fillRect(0,0,W,H);
+
+  // draw subtle grid
+  ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+  ctx.lineWidth = 1;
+  for(let x=0;x<W;x+=40){
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke();
+  }
+  for(let y=0;y<H;y+=40){
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke();
+  }
+
+  // draw obstacles
+  for(const ob of obstacles){
+    ctx.fillStyle = '#5a3c2a';
+    roundRect(ctx, ob.x, ob.y, ob.w, ob.h, 6, true, false);
+    // hazard stripes
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    for(let sx=0;sx<ob.w; sx+=16){
+      ctx.fillRect(ob.x+sx, ob.y+2, 8, ob.h-4);
+    }
+  }
+
+  // draw police & player with simple shadow
+  drawShadowed(player);
+  drawShadowed(police);
+
+  // debug: draw vectors
+  if(debug){
+    // police line to player
+    ctx.strokeStyle = 'rgba(255,0,0,0.7)'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(police.x,police.y); ctx.lineTo(player.x,player.y); ctx.stroke();
+    ctx.fillStyle='yellow'; ctx.fillText(`pSpeed:${police.speed.toFixed(2)}`, police.x+10, police.y+10);
+  }
+
+  // HUD update
+  timeEl.textContent = state.time.toFixed(1);
+  distEl.textContent = Math.floor(state.distance);
+
+  // minimap (small)
+  drawMinimap();
+}
+
+function drawShadowed(car){
+  // shadow
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath();
+  ctx.ellipse(car.x+6, car.y+8, car.width*0.6, car.height*0.28, 0, 0, Math.PI*2);
+  ctx.fill();
+  ctx.restore();
+  car.draw(ctx);
+}
+
+// minimap bottom-left
+function drawMinimap(){
+  const mapW = 160, mapH = 110;
+  const px = 8, py = H - mapH - 8;
+  ctx.save();
+  ctx.globalAlpha = 0.9;
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  roundRect(ctx, px-4, py-4, mapW+8, mapH+8, 8, true, false);
+  ctx.fillStyle = '#072';
+  ctx.fillRect(px, py, mapW, mapH);
+  // scale world to minimap
+  const scaleX = mapW / W, scaleY = mapH / H;
+  // obstacles
+  for(const ob of obstacles){
+    ctx.fillStyle = '#613';
+    ctx.fillRect(px + ob.x*scaleX, py + ob.y*scaleY, ob.w*scaleX, ob.h*scaleY);
+  }
+  // police
+  ctx.fillStyle = '#f66';
+  ctx.beginPath(); ctx.arc(px + police.x*scaleX, py + police.y*scaleY, 4, 0, Math.PI*2); ctx.fill();
+  // player
+  ctx.fillStyle = '#7ff';
+  ctx.beginPath(); ctx.arc(px + player.x*scaleX, py + player.y*scaleY, 4, 0, Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+// show overlay message
+function showOverlay(html){
+  overlay.innerHTML = html + '<div style="margin-top:14px"><button id="overlayRestart">Nochmal</button></div>';
+  overlay.style.display = 'block';
+  document.getElementById('overlayRestart').onclick = () => { newGame(); };
+}
+
+// helper: simple start
+newGame();
+
+// small polish: pause if tab hidden
+document.addEventListener('visibilitychange', () => {
+  if(document.hidden){ state.running = false; showOverlay('Pause — Tab nicht aktiv.<small>Klicke auf "Nochmal" zum Weiterspielen</small>'); }
+});
+
+// Prevent arrow keys scrolling
+window.addEventListener("keydown", function(e) {
+  if(["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].indexOf(e.code) > -1) {
+    e.preventDefault();
+  }
+}, false);
+
+</script>
+</body>
+</html>
